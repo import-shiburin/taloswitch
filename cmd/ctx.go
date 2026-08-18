@@ -23,6 +23,9 @@ var ctxCmd = &cobra.Command{
 With no argument an interactive picker opens. A bare "-" returns to the
 previously selected context.
 
+Press ctrl-x in the picker to delete selected context.
+This alters ~/.talos/config or the file the context came from.
+
 Invoked through the tsw function installed by ` + "`taloswitch init`" + `; the raw
 subcommand prints shell code rather than switching anything.`,
 	Args:    cobra.MaximumNArgs(1),
@@ -52,7 +55,8 @@ func runCtx(cmd *cobra.Command, args []string) error {
 	// seeds prev, so the first `tsw -` has a target
 	currentContext(merged, sess.Meta)
 
-	target, err := chooseContext(merged, sess.Meta, args)
+	// a delete inside the picker reloads, so merged comes back out
+	target, merged, err := chooseContext(merged, sess.Meta, args)
 	if err != nil {
 		return err
 	}
@@ -71,7 +75,8 @@ func runCtx(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func chooseContext(merged *source.Merged, meta *session.Meta, args []string) (string, error) {
+// returns the config the target was chosen from, which a delete replaces
+func chooseContext(merged *source.Merged, meta *session.Meta, args []string) (string, *source.Merged, error) {
 	names := merged.Names()
 
 	if len(args) == 0 {
@@ -81,18 +86,18 @@ func chooseContext(merged *source.Merged, meta *session.Meta, args []string) (st
 	switch arg := args[0]; arg {
 	case "-":
 		if meta.PrevContext == "" {
-			return "", errors.New("no previous context in this shell")
+			return "", nil, errors.New("no previous context in this shell")
 		}
 
 		if !slices.Contains(names, meta.PrevContext) {
-			return "", fmt.Errorf("previous context %q no longer exists", meta.PrevContext)
+			return "", nil, fmt.Errorf("previous context %q no longer exists", meta.PrevContext)
 		}
 
-		return meta.PrevContext, nil
+		return meta.PrevContext, merged, nil
 
 	default:
 		if slices.Contains(names, arg) {
-			return arg, nil
+			return arg, merged, nil
 		}
 
 		var matches []string
@@ -104,44 +109,127 @@ func chooseContext(merged *source.Merged, meta *session.Meta, args []string) (st
 		}
 
 		if len(matches) == 1 {
-			return matches[0], nil
+			return matches[0], merged, nil
 		}
 
 		if len(matches) > 1 {
-			return "", fmt.Errorf("%q matches several contexts: %s", arg, strings.Join(matches, ", "))
+			return "", nil, fmt.Errorf("%q matches several contexts: %s", arg, strings.Join(matches, ", "))
 		}
 
-		return "", fmt.Errorf("no such context %q (available: %s)", arg, strings.Join(names, ", "))
+		return "", nil, fmt.Errorf("no such context %q (available: %s)", arg, strings.Join(names, ", "))
 	}
 }
 
-func pickContext(merged *source.Merged, meta *session.Meta) (string, error) {
-	current := currentContext(merged, meta)
+var deleteAction = picker.Action{Key: "ctrl-x", Word: "d", Label: "delete"}
 
-	items := make([]picker.Item, 0, len(merged.Config.Contexts))
-
-	for _, name := range merged.Names() {
-		items = append(items, picker.Item{
-			Value:   name,
-			Display: contextRow(merged, name, current, meta.PrevContext),
-		})
-	}
-
+func pickContext(merged *source.Merged, meta *session.Meta) (string, *source.Merged, error) {
 	self, err := os.Executable()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
-	selected, err := picker.Pick(items, picker.Options{
-		Prompt:  "talos ctx > ",
-		Header:  fmt.Sprintf("current: %s", current),
-		Preview: fmt.Sprintf("%s _preview ctx {1}", quotePOSIX(self)),
-	})
+	var query string
+
+	// a delete drops back into the picker, so the list is rebuilt every round
+	for {
+		names := merged.Names()
+		if len(names) == 0 {
+			return "", nil, errors.New("no contexts left to switch to")
+		}
+
+		current := currentContext(merged, meta)
+
+		items := make([]picker.Item, 0, len(names))
+
+		for _, name := range names {
+			items = append(items, picker.Item{
+				Value:   name,
+				Display: contextRow(merged, name, current, meta.PrevContext),
+			})
+		}
+
+		selected, err := picker.Pick(items, picker.Options{
+			Prompt:  "talos ctx > ",
+			Header:  fmt.Sprintf("current: %s", current),
+			Preview: fmt.Sprintf("%s _preview ctx {1}", quotePOSIX(self)),
+			Query:   query,
+			Actions: []picker.Action{deleteAction},
+		})
+		if err != nil {
+			return "", nil, err
+		}
+
+		if selected.Action != deleteAction.Key {
+			return selected.Values[0], merged, nil
+		}
+
+		query = selected.Query
+
+		if merged, err = deleteContext(merged, meta, selected.Values[0]); err != nil {
+			return "", nil, err
+		}
+	}
+}
+
+// the one place taloswitch writes to a config it did not create, so the file
+// is named before the question
+func deleteContext(merged *source.Merged, meta *session.Meta, name string) (*source.Merged, error) {
+	origin, ok := merged.Origins[name]
+	if !ok {
+		return nil, fmt.Errorf("no such context %q", name)
+	}
+
+	ctx := merged.Context(name)
+
+	fmt.Fprintf(os.Stderr, "\n%s %s\n", paint(red, "delete context"), paint(bold, name))
+	fmt.Fprintf(os.Stderr, "  %s %s\n", field("from"), origin.Path)
+
+	if origin.Renamed() {
+		fmt.Fprintf(os.Stderr, "  %s %s\n", field("named"), origin.Original+" in that file")
+	}
+
+	if len(ctx.Endpoints) > 0 {
+		fmt.Fprintf(os.Stderr, "  %s %s\n", field("endpoints"), strings.Join(ctx.Endpoints, ", "))
+	}
+
+	if name == meta.Context {
+		fmt.Fprintf(os.Stderr, "  %s %s\n", field("warning"), paint(yellow, "this shell is using it"))
+	}
+
+	fmt.Fprintf(os.Stderr, "  %s\n", paint(dim, "its keys go with it, and this cannot be undone"))
+
+	confirmed, err := picker.Confirm("delete?")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return selected[0], nil
+	if !confirmed {
+		fmt.Fprintf(os.Stderr, "%s %s\n\n", paint(dim, "kept"), name)
+
+		return merged, nil
+	}
+
+	res, err := source.Delete(origin)
+	if err != nil {
+		return nil, err
+	}
+
+	meta.Forget(name)
+
+	fmt.Fprintf(os.Stderr, "%s %s\n", paint(red, "deleted"), paint(bold, name))
+
+	if res.Repointed != "" {
+		fmt.Fprintf(os.Stderr, "  %s %s\n", field("default"), origin.Path+" now opens on "+res.Repointed)
+	}
+
+	if res.Remaining == 0 {
+		fmt.Fprintf(os.Stderr, "  %s %s\n", field("empty"), paint(yellow, origin.Path+" has no contexts left"))
+	}
+
+	fmt.Fprintln(os.Stderr)
+
+	// names shift when a delete frees up a collision, so reload rather than prune
+	return source.Load()
 }
 
 func contextRow(merged *source.Merged, name, current, prev string) string {

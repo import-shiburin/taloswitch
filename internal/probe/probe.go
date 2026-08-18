@@ -1,8 +1,7 @@
 // Package probe performs a cheap liveness check against a Talos endpoint.
 //
 // a TCP handshake on the apid port, not an API call: the preview pane needs an
-// answer well under a second, and a dial already separates "reachable from here"
-// from the failure everyone hits (wrong VPN, node down).
+// answer well under a second.
 package probe
 
 import (

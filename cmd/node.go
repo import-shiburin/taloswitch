@@ -149,9 +149,9 @@ func pickNodes(meta *session.Meta, context string, all []string) ([]string, erro
 		return nil, err
 	}
 
-	if len(chosen) == 0 {
+	if len(chosen.Values) == 0 {
 		return nil, errors.New("no nodes selected")
 	}
 
-	return chosen, nil
+	return chosen.Values, nil
 }

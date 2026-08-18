@@ -84,6 +84,57 @@ func TestSetContextTracksPrevious(t *testing.T) {
 	}
 }
 
+// a deleted context must not survive as this shell's `tsw -` target
+func TestForgetLeavesNoTrace(t *testing.T) {
+	m := &Meta{}
+
+	m.SetNodes("doomed", []string{"10.0.0.1"})
+	m.SetNodes("doomed", []string{"10.0.0.2"})
+	m.SetNodes("keep", []string{"10.0.1.1"})
+	m.AllNodes = map[string][]string{"doomed": {"10.0.0.1"}, "keep": {"10.0.1.1"}}
+
+	m.SetContext("doomed")
+	m.SetContext("keep")
+
+	if m.PrevContext != "doomed" {
+		t.Fatalf("prev = %q, want the context about to be deleted", m.PrevContext)
+	}
+
+	m.Forget("doomed")
+
+	if m.PrevContext != "" {
+		t.Errorf("prev = %q, want it cleared", m.PrevContext)
+	}
+
+	for name, got := range map[string][]string{
+		"nodes":     m.Nodes["doomed"],
+		"prevNodes": m.PrevNodes["doomed"],
+		"allNodes":  m.AllNodes["doomed"],
+	} {
+		if len(got) != 0 {
+			t.Errorf("%s still holds %v", name, got)
+		}
+	}
+
+	if !slices.Equal(m.Nodes["keep"], []string{"10.0.1.1"}) {
+		t.Errorf("nodes for the surviving context = %v", m.Nodes["keep"])
+	}
+
+	// deleting the context in use clears it, so the next switch does not record
+	// a dead name as previous
+	m.Forget("keep")
+
+	if m.Context != "" {
+		t.Errorf("context = %q, want it cleared", m.Context)
+	}
+
+	m.SetContext("fresh")
+
+	if m.PrevContext != "" {
+		t.Errorf("prev = %q after switching away from a deleted context", m.PrevContext)
+	}
+}
+
 func TestSetNodesTracksPrevious(t *testing.T) {
 	m := &Meta{}
 

@@ -1,9 +1,8 @@
 // Package session manages the per-shell talosconfig.
 //
 // a child cannot mutate its parent's env, so switching prints an
-// `export TALOSCONFIG=...` for a shell function to eval; ~/.talos/config is only
-// ever read. files embed client private keys: 0600 inside a 0700 dir, under
-// TMPDIR, which macOS already makes per-user.
+// `export TALOSCONFIG=...` for a shell function to eval. files embed client
+// private keys: 0600 inside a 0700 dir.
 package session
 
 import (
@@ -61,6 +60,22 @@ func (m *Meta) SetNodes(context string, nodes []string) {
 	}
 
 	m.Nodes[context] = nodes
+}
+
+// Forget drops a deleted context, so it cannot become a `tsw -` target.
+func (m *Meta) Forget(context string) {
+	delete(m.Nodes, context)
+	delete(m.PrevNodes, context)
+	delete(m.AllNodes, context)
+
+	if m.PrevContext == context {
+		m.PrevContext = ""
+	}
+
+	// left empty, the next switch re-seeds it from the config's own context
+	if m.Context == context {
+		m.Context = ""
+	}
 }
 
 // re-selecting must not collapse prev onto itself, or `tsw -` no-ops
@@ -181,8 +196,8 @@ func (s *Session) Bound() bool {
 	return os.Getenv(EnvTalos) == s.ConfigPath
 }
 
-// run before resolving a session: dead files must go before a new shell claims
-// the PID; the session ID covers the rest
+// GC runs before a session resolves: dead files must go before a new shell
+// claims the PID.
 func GC(keep string) (int, error) {
 	dir, err := Dir()
 	if err != nil {

@@ -27,8 +27,7 @@ var rootCmd = &cobra.Command{
 	Long: `taloswitch gives every terminal its own Talos context and node selection.
 
 Switching writes a private talosconfig for the current shell and points
-TALOSCONFIG at it, so a switch in one terminal leaves the others untouched and
-~/.talos/config is never modified.
+TALOSCONFIG at it, so a switch in one terminal leaves the others untouched.
 
 This requires the shell integration:
 

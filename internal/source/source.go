@@ -1,8 +1,8 @@
 // Package source discovers talosconfig files and merges them into one config.
 //
-// not machinery's Config.Merge: it walks a randomised map and numbers collisions
-// ("prod-1"), so the same cluster can get a different name each run. names get
-// typed by users and stored in session state, so collisions resolve by file stem.
+// not machinery's Config.Merge: it walks a randomised map and numbers
+// collisions ("prod-1"), so the same cluster can get a different name each run.
+// names are typed by users and stored in session state, so they must be stable.
 package source
 
 import (

@@ -25,8 +25,7 @@ func render(tmpl, binary string) string {
 	return strings.ReplaceAll(tmpl, "@BIN@", binary)
 }
 
-// session ID from $RANDOM, not the binary: no subprocess at shell startup, and
-// it only has to be unique among live shells
+// session ID from $RANDOM, not the binary: no subprocess at shell startup
 const zshTemplate = `# taloswitch shell integration (zsh)
 export TALOSWITCH_SHELL_PID=$$
 if [ -z "${TALOSWITCH_SESSION_ID:-}" ]; then

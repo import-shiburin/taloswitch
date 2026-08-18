@@ -1,8 +1,5 @@
 // Package picker presents an interactive selection list.
 //
-// fzf when available: its preview pane is what makes the context list worth
-// reading. a numbered prompt covers a bare machine.
-//
 // nothing here may print to stdout, which carries shell code the caller evals.
 // fzf is usable only because it draws on /dev/tty.
 package picker
@@ -24,6 +21,15 @@ type Item struct {
 	Display string
 }
 
+// Action closes the picker to do something to the highlighted item instead of
+// choosing it.
+type Action struct {
+	Key string // fzf binding, e.g. "ctrl-x"
+	// typed before the number in the numbered prompt
+	Word  string
+	Label string
+}
+
 type Options struct {
 	Prompt string
 	Header string
@@ -31,6 +37,14 @@ type Options struct {
 	Preview string
 	Multi   bool
 	Query   string
+	Actions []Action
+}
+
+type Selection struct {
+	Values []string
+	// Action.Key that closed the picker; empty when it was ENTER
+	Action string
+	Query  string
 }
 
 func Available() bool {
@@ -39,9 +53,9 @@ func Available() bool {
 	return err == nil
 }
 
-func Pick(items []Item, opts Options) ([]string, error) {
+func Pick(items []Item, opts Options) (Selection, error) {
 	if len(items) == 0 {
-		return nil, errors.New("nothing to choose from")
+		return Selection{}, errors.New("nothing to choose from")
 	}
 
 	if Available() {
@@ -51,7 +65,34 @@ func Pick(items []Item, opts Options) ([]string, error) {
 	return pickFallback(items, opts)
 }
 
-func pickFzf(items []Item, opts Options) ([]string, error) {
+// Confirm asks a yes/no question, defaulting to no.
+func Confirm(question string) (bool, error) {
+	tty, err := os.Open("/dev/tty")
+	if err != nil {
+		return false, fmt.Errorf("no terminal available to confirm on: %w", err)
+	}
+
+	defer tty.Close() //nolint:errcheck
+
+	fmt.Fprintf(os.Stderr, "%s [y/N] ", question)
+
+	line, err := bufio.NewReader(tty).ReadString('\n')
+	if err != nil && line == "" {
+		// EOF leaves the cursor on the prompt
+		fmt.Fprintln(os.Stderr)
+
+		return false, nil
+	}
+
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func pickFzf(items []Item, opts Options) (Selection, error) {
 	// tab-split: the preview gets the bare value, the user the decorated row
 	var input strings.Builder
 
@@ -71,12 +112,21 @@ func pickFzf(items []Item, opts Options) ([]string, error) {
 		"--prompt=" + opts.Prompt,
 	}
 
-	if opts.Header != "" {
-		args = append(args, "--header="+opts.Header)
+	if head := header(opts, func(a Action) string { return a.Key }); head != "" {
+		args = append(args, "--header="+head)
 	}
 
 	if opts.Query != "" {
 		args = append(args, "--query="+opts.Query)
+	}
+
+	if len(opts.Actions) > 0 {
+		keys := make([]string, 0, len(opts.Actions))
+		for _, a := range opts.Actions {
+			keys = append(keys, a.Key)
+		}
+
+		args = append(args, "--expect="+strings.Join(keys, ","), "--print-query")
 	}
 
 	if opts.Preview != "" {
@@ -101,41 +151,58 @@ func pickFzf(items []Item, opts Options) ([]string, error) {
 		var exitErr *exec.ExitError
 		// fzf exits 130 on Ctrl-C/Esc and 1 when nothing matched.
 		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 130 || exitErr.ExitCode() == 1) {
-			return nil, ErrAborted
+			return Selection{}, ErrAborted
 		}
 
-		return nil, fmt.Errorf("running fzf: %w", err)
+		return Selection{}, fmt.Errorf("running fzf: %w", err)
 	}
 
-	var selected []string
+	return parseFzf(string(out), len(opts.Actions) > 0)
+}
 
-	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+// with --print-query fzf prints the query first and, with --expect, the key
+// after it; the key line is empty when ENTER closed the picker
+func parseFzf(out string, expect bool) (Selection, error) {
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+
+	var sel Selection
+
+	if expect {
+		if len(lines) < 2 {
+			return Selection{}, ErrAborted
+		}
+
+		sel.Query, sel.Action, lines = lines[0], lines[1], lines[2:]
+	}
+
+	for _, line := range lines {
 		if line == "" {
 			continue
 		}
 
 		value, _, _ := strings.Cut(line, "\t")
-		selected = append(selected, value)
+		sel.Values = append(sel.Values, value)
 	}
 
-	if len(selected) == 0 {
-		return nil, ErrAborted
+	// an action taken on a query that matches nothing has no item to act on
+	if len(sel.Values) == 0 {
+		return Selection{}, ErrAborted
 	}
 
-	return selected, nil
+	return sel, nil
 }
 
-func pickFallback(items []Item, opts Options) ([]string, error) {
+func pickFallback(items []Item, opts Options) (Selection, error) {
 	// not stdin; it may be a pipe
 	tty, err := os.Open("/dev/tty")
 	if err != nil {
-		return nil, fmt.Errorf("fzf not found and no terminal available: %w", err)
+		return Selection{}, fmt.Errorf("fzf not found and no terminal available: %w", err)
 	}
 
 	defer tty.Close() //nolint:errcheck
 
-	if opts.Header != "" {
-		fmt.Fprintf(os.Stderr, "%s\n", opts.Header)
+	if head := header(opts, func(a Action) string { return a.Word + " <n>" }); head != "" {
+		fmt.Fprintf(os.Stderr, "%s\n", head)
 	}
 
 	for i, it := range items {
@@ -151,28 +218,67 @@ func pickFallback(items []Item, opts Options) ([]string, error) {
 
 	line, err := bufio.NewReader(tty).ReadString('\n')
 	if err != nil && line == "" {
-		return nil, ErrAborted
+		return Selection{}, ErrAborted
 	}
 
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
-		return nil, ErrAborted
+		return Selection{}, ErrAborted
 	}
 
-	if !opts.Multi && len(fields) > 1 {
-		return nil, errors.New("only one selection allowed")
+	var sel Selection
+
+	// "d 3" asks for the action rather than the selection
+	for _, a := range opts.Actions {
+		if !strings.EqualFold(fields[0], a.Word) {
+			continue
+		}
+
+		sel, fields = Selection{Action: a.Key}, fields[1:]
+
+		if len(fields) == 0 {
+			return Selection{}, fmt.Errorf("%s which one? %s takes an item number, as in %q",
+				a.Label, a.Word, a.Word+" 1")
+		}
+
+		if len(fields) > 1 {
+			return Selection{}, fmt.Errorf("%s takes one item at a time", a.Label)
+		}
+
+		break
 	}
 
-	var selected []string
+	if sel.Action == "" && !opts.Multi && len(fields) > 1 {
+		return Selection{}, errors.New("only one selection allowed")
+	}
 
 	for _, f := range fields {
 		n, err := strconv.Atoi(f)
 		if err != nil || n < 1 || n > len(items) {
-			return nil, fmt.Errorf("invalid selection %q", f)
+			return Selection{}, fmt.Errorf("invalid selection %q", f)
 		}
 
-		selected = append(selected, items[n-1].Value)
+		sel.Values = append(sel.Values, items[n-1].Value)
 	}
 
-	return selected, nil
+	return sel, nil
+}
+
+// reach renders how an action is triggered, which differs per picker
+func header(opts Options, reach func(Action) string) string {
+	if len(opts.Actions) == 0 {
+		return opts.Header
+	}
+
+	hints := make([]string, 0, len(opts.Actions))
+	for _, a := range opts.Actions {
+		hints = append(hints, fmt.Sprintf("%s to %s", reach(a), a.Label))
+	}
+
+	hint := strings.Join(hints, ", ")
+	if opts.Header == "" {
+		return hint
+	}
+
+	return opts.Header + " — " + hint
 }
